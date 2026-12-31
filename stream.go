@@ -3,10 +3,13 @@ package deepseek
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/goloop/ai"
 )
@@ -91,6 +94,10 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req *ChatRequest) ite
 				yield(ChatStreamChunk{}, e)
 				return
 			}
+			if e := streamError(data, &chunk); e != nil {
+				yield(ChatStreamChunk{}, e)
+				return
+			}
 			for _, choice := range chunk.Choices {
 				if choice.FinishReason != "" {
 					finished = true
@@ -104,6 +111,41 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req *ChatRequest) ite
 			yield(ChatStreamChunk{}, io.ErrUnexpectedEOF)
 		}
 	}
+}
+
+// streamError reports a failure announced inside a stream. The HTTP status was
+// 200 by then, so the event is the only place the failure is written; read as
+// an ordinary chunk it is empty, and the stream would end as if it succeeded.
+// A finish reason of "insufficient_system_resource" is the other form: the
+// generation was interrupted and what arrived is not a whole answer.
+func streamError(data string, chunk *ChatStreamChunk) error {
+	for _, choice := range chunk.Choices {
+		if choice.FinishReason == "insufficient_system_resource" {
+			return &ai.APIError{
+				Status:  http.StatusServiceUnavailable,
+				Type:    choice.FinishReason,
+				Message: "the generation was interrupted",
+				Raw:     json.RawMessage(data),
+			}
+		}
+	}
+	if !strings.Contains(data, `"error"`) {
+		return nil
+	}
+	var w struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal([]byte(data), &w) != nil || w.Error == nil || string(w.Error) == "null" {
+		return nil
+	}
+	err := parseError(0, []byte(data))
+	var apiErr *ai.APIError
+	if errors.As(err, &apiErr) {
+		if code, e := strconv.Atoi(apiErr.Code); e == nil && code >= 400 && code < 600 {
+			apiErr.Status = code
+		}
+	}
+	return err
 }
 
 type toolAcc struct {
@@ -132,8 +174,12 @@ func (c *Client) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Chunk
 		var order []int
 		var usage ai.Usage
 
+		// reasoning is what the model thought before calling a tool. It goes
+		// out on the first call, see reasoningState.
+		var reasoning strings.Builder
+
 		flushTools := func() bool {
-			for _, idx := range order {
+			for i, idx := range order {
 				t := tools[idx]
 				input := t.args
 				if len(input) == 0 {
@@ -146,6 +192,9 @@ func (c *Client) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Chunk
 					return false
 				}
 				call := ai.ToolUse{ID: t.id, Name: t.name, Input: json.RawMessage(input)}
+				if i == 0 {
+					call.ProviderState = reasoningState(reasoning.String())
+				}
 				if !yield(ai.Chunk{ToolCall: &call}, nil) {
 					return false
 				}
@@ -174,6 +223,10 @@ func (c *Client) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Chunk
 				yield(ai.Chunk{}, e)
 				return
 			}
+			if e := streamError(data, &chunk); e != nil {
+				yield(ai.Chunk{}, e)
+				return
+			}
 			if chunk.Usage != nil {
 				usage = ai.Usage{
 					InputTokens:  chunk.Usage.PromptTokens,
@@ -185,6 +238,7 @@ func (c *Client) Stream(ctx context.Context, req *ai.Request) iter.Seq2[ai.Chunk
 				if choice.FinishReason != "" {
 					sawFinish = true
 				}
+				reasoning.WriteString(choice.Delta.ReasoningContent)
 				if choice.Delta.Content != "" {
 					if !yield(ai.Chunk{Text: choice.Delta.Content, Raw: json.RawMessage(data)}, nil) {
 						return

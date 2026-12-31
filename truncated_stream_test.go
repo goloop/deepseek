@@ -100,3 +100,73 @@ func TestStreamInvalidToolArgumentsAreAnError(t *testing.T) {
 		t.Error("invalid tool arguments were not reported")
 	}
 }
+
+// A failure announced inside the stream is the provider's error, not the end
+// of an answer.
+func TestStreamErrorEvent(t *testing.T) {
+	for _, tail := range [][]string{{`data: [DONE]`, ``}, nil} {
+		_, doneSeen, err := streamOf(t, append([]string{
+			`data: {"choices":[{"delta":{"content":"half"}}]}`, ``,
+			`data: {"error":{"message":"overloaded","code":503}}`, ``,
+		}, tail...))
+		var apiErr *ai.APIError
+		if !errors.As(err, &apiErr) || apiErr.Message != "overloaded" || apiErr.Status != 503 {
+			t.Fatalf("err = %v, want the provider's error", err)
+		}
+		if doneSeen {
+			t.Error("a failed stream reported Done")
+		}
+	}
+}
+
+// A replayed call without arguments still carries a JSON document.
+func TestReplayedCallWithoutArguments(t *testing.T) {
+	if got := toolArguments(nil); got != "{}" {
+		t.Errorf("toolArguments(nil) = %q, want {}", got)
+	}
+}
+
+// This finish reason means the generation broke off, and Done has no field to
+// say so.
+func TestStreamInterrupted(t *testing.T) {
+	_, doneSeen, err := streamOf(t, []string{
+		`data: {"choices":[{"delta":{"content":"half"}}]}`, ``,
+		`data: {"choices":[{"delta":{},"finish_reason":"insufficient_system_resource"}]}`, ``,
+		`data: [DONE]`, ``,
+	})
+	var apiErr *ai.APIError
+	if !errors.As(err, &apiErr) || doneSeen {
+		t.Fatalf("err = %v, done = %v, want an API error", err, doneSeen)
+	}
+}
+
+// The reasoning of a tool-call turn travels on the call and returns with it.
+func TestReasoningSurvivesToolLoop(t *testing.T) {
+	calls, _, err := streamOf(t, []string{
+		`data: {"choices":[{"delta":{"reasoning_content":"I should "}}]}`, ``,
+		`data: {"choices":[{"delta":{"reasoning_content":"look."}}]}`, ``,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"f","arguments":"{}"}},` +
+			`{"index":1,"id":"b","function":{"name":"g","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`, ``,
+		`data: [DONE]`, ``,
+	})
+	if err != nil || len(calls) != 2 {
+		t.Fatalf("calls = %v, err = %v", calls, err)
+	}
+	msgs := chatMessages(&ai.Request{Messages: []ai.Message{{
+		Role: ai.RoleAssistant, Parts: []ai.Part{*calls[0], *calls[1]},
+	}}}, "")
+	if got := msgs[0].ReasoningContent; got != "I should look." {
+		t.Errorf("ReasoningContent = %q", got)
+	}
+
+	resp, err := chatToResponse(&ChatResponse{Choices: []ChatChoice{{Message: ChatMessage{
+		ReasoningContent: "why",
+		ToolCalls:        []ChatToolCall{{ID: "a", Function: ChatFunctionCall{Name: "f"}}},
+	}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.ToolCalls()[0].ProviderState[stateKey]; got != "why" {
+		t.Errorf("ProviderState = %q", got)
+	}
+}

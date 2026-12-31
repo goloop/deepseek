@@ -286,12 +286,15 @@ func chatMessages(req *ai.Request, system string) []ChatMessage {
 				case ai.Text:
 					text.WriteString(v.Text)
 				case ai.ToolUse:
+					if msg.ReasoningContent == "" {
+						msg.ReasoningContent = v.ProviderState[stateKey]
+					}
 					msg.ToolCalls = append(msg.ToolCalls, ChatToolCall{
 						ID:   v.ID,
 						Type: "function",
 						Function: ChatFunctionCall{
 							Name:      v.Name,
-							Arguments: string(v.Input),
+							Arguments: toolArguments(v.Input),
 						},
 					})
 				}
@@ -325,7 +328,9 @@ func userContent(parts []ai.Part) any {
 	for _, p := range parts {
 		switch v := p.(type) {
 		case ai.Text:
-			cps = append(cps, contentPart{Type: "text", Text: v.Text})
+			if v.Text != "" { // an empty text part is refused
+				cps = append(cps, contentPart{Type: "text", Text: v.Text})
+			}
 		case ai.Image:
 			url := v.URL
 			if len(v.Data) > 0 {
@@ -399,7 +404,7 @@ func chatToResponse(cr *ChatResponse) (*ai.Response, error) {
 	if s := contentText(ch.Message.Content); s != "" {
 		resp.Parts = append(resp.Parts, ai.Text{Text: s})
 	}
-	for _, tc := range ch.Message.ToolCalls {
+	for i, tc := range ch.Message.ToolCalls {
 		args := tc.Function.Arguments
 		if args == "" {
 			args = "{}"
@@ -407,11 +412,39 @@ func chatToResponse(cr *ChatResponse) (*ai.Response, error) {
 		if !json.Valid([]byte(args)) {
 			return nil, fmt.Errorf("invalid JSON arguments for tool %q", tc.Function.Name)
 		}
-		resp.Parts = append(resp.Parts, ai.ToolUse{
+		call := ai.ToolUse{
 			ID:    tc.ID,
 			Name:  tc.Function.Name,
 			Input: json.RawMessage(args),
-		})
+		}
+		if i == 0 {
+			call.ProviderState = reasoningState(ch.Message.ReasoningContent)
+		}
+		resp.Parts = append(resp.Parts, call)
 	}
 	return resp, nil
+}
+
+// stateKey is this driver's entry in [ai.ToolUse.ProviderState].
+const stateKey = "deepseek"
+
+// reasoningState carries the reasoning behind a tool call on the call itself.
+// In thinking mode the API refuses a conversation whose tool-call turn comes
+// back without the reasoning it was sent with, so the first call of a turn
+// keeps it and chatMessages puts it back.
+func reasoningState(reasoning string) map[string]string {
+	if reasoning == "" {
+		return nil
+	}
+	return map[string]string{stateKey: reasoning}
+}
+
+// toolArguments renders the arguments of a replayed tool call. A call without
+// arguments carries an empty object: the field holds a JSON document, and an
+// empty string is not one.
+func toolArguments(in json.RawMessage) string {
+	if len(in) == 0 || string(in) == "null" {
+		return "{}"
+	}
+	return string(in)
 }
